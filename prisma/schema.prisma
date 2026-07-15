@@ -1,0 +1,214 @@
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+enum Role {
+  CIVILIAN
+  UNDERCOVER
+  MR_WHITE
+}
+
+enum RoomStatus {
+  WAITING
+  IN_GAME
+  FINISHED
+  CANCELLED
+}
+
+enum RoomState {
+  WAITING
+  CONFIGURING
+  REVEALING_ROLES
+  DISCUSSING
+  VOTING
+  VOTE_RESULT
+  MR_WHITE_GUESS
+  ROUND_END
+  GAME_OVER
+  CANCELLED
+}
+
+enum Winner {
+  CIVILIANS
+  UNDERCOVERS
+  MR_WHITE
+}
+
+model User {
+  id        String   @id @default(cuid())
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+}
+
+model GuestSession {
+  id            String         @id @default(cuid())
+  sessionKey    String         @unique
+  displayName   String
+  isAdmin       Boolean        @default(false)
+  createdAt     DateTime       @default(now())
+  updatedAt     DateTime       @updatedAt
+  roomPlayers   RoomPlayer[]
+  refreshTokens RefreshToken[]
+}
+
+model RefreshToken {
+  id             String       @id @default(cuid())
+  tokenId        String       @unique
+  guestSessionId String
+  guestSession   GuestSession @relation(fields: [guestSessionId], references: [id], onDelete: Cascade)
+  revokedAt      DateTime?
+  createdAt      DateTime     @default(now())
+}
+
+model Room {
+  id           String       @id @default(cuid())
+  code         String       @unique
+  hostPlayerId String?
+  status       RoomStatus   @default(WAITING)
+  state        RoomState    @default(WAITING)
+  settings     Json
+  createdAt    DateTime     @default(now())
+  updatedAt    DateTime     @updatedAt
+  expiresAt    DateTime
+  players      RoomPlayer[]
+  games        Game[]
+}
+
+model RoomPlayer {
+  id             String       @id @default(cuid())
+  roomId         String
+  room           Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  guestSessionId String
+  guestSession   GuestSession @relation(fields: [guestSessionId], references: [id], onDelete: Cascade)
+  name           String
+  avatarSeed     String
+  isHost         Boolean      @default(false)
+  isReady        Boolean      @default(false)
+  connected      Boolean      @default(true)
+  joinedAt       DateTime     @default(now())
+  disconnectedAt DateTime?
+  gamePlayers    GamePlayer[]
+  votesCast      Vote[]       @relation("VoteVoter")
+  votesReceived  Vote[]       @relation("VoteTarget")
+  turns          PlayerTurn[]
+
+  @@unique([roomId, guestSessionId])
+  @@unique([roomId, name])
+  @@index([roomId])
+}
+
+model Game {
+  id                 String       @id @default(cuid())
+  roomId             String
+  room               Room         @relation(fields: [roomId], references: [id], onDelete: Cascade)
+  wordPairId         String?
+  wordPair           WordPair?    @relation(fields: [wordPairId], references: [id], onDelete: SetNull)
+  state              RoomState    @default(REVEALING_ROLES)
+  roundNumber        Int          @default(1)
+  civilianWord       String
+  undercoverWord     String
+  winner             Winner?
+  startedAt          DateTime     @default(now())
+  endedAt            DateTime?
+  players            GamePlayer[]
+  rounds             GameRound[]
+  votes              Vote[]
+  events             GameEvent[]
+
+  @@index([wordPairId])
+}
+
+model GamePlayer {
+  id                String      @id @default(cuid())
+  gameId            String
+  game              Game        @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  playerId          String
+  player            RoomPlayer  @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  role              Role
+  secretWord        String?
+  alive             Boolean     @default(true)
+  roleSeen          Boolean     @default(false)
+  eliminatedRound   Int?
+  score             Int         @default(0)
+
+  @@unique([gameId, playerId])
+}
+
+model GameRound {
+  id                 String       @id @default(cuid())
+  gameId             String
+  game               Game         @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  roundNumber        Int
+  eliminatedPlayerId String?
+  voteSummary        Json?
+  createdAt          DateTime     @default(now())
+  turns              PlayerTurn[]
+
+  @@unique([gameId, roundNumber])
+}
+
+model PlayerTurn {
+  id          String      @id @default(cuid())
+  roundId     String
+  round       GameRound   @relation(fields: [roundId], references: [id], onDelete: Cascade)
+  playerId    String
+  player      RoomPlayer  @relation(fields: [playerId], references: [id], onDelete: Cascade)
+  orderIndex  Int
+  completedAt DateTime?
+
+  @@unique([roundId, playerId])
+}
+
+model Vote {
+  id             String      @id @default(cuid())
+  gameId         String
+  game           Game        @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  roundNumber    Int
+  voterPlayerId  String
+  voter          RoomPlayer  @relation("VoteVoter", fields: [voterPlayerId], references: [id], onDelete: Cascade)
+  targetPlayerId String
+  target         RoomPlayer  @relation("VoteTarget", fields: [targetPlayerId], references: [id], onDelete: Cascade)
+  createdAt      DateTime    @default(now())
+
+  @@unique([gameId, roundNumber, voterPlayerId])
+}
+
+model WordPack {
+  id          String     @id @default(cuid())
+  name        String
+  slug        String     @unique
+  description String
+  language    String     @default("vi")
+  isPublic    Boolean    @default(true)
+  createdAt   DateTime   @default(now())
+  updatedAt   DateTime   @updatedAt
+  pairs       WordPair[]
+}
+
+model WordPair {
+  id              String   @id @default(cuid())
+  wordPackId      String
+  wordPack        WordPack @relation(fields: [wordPackId], references: [id], onDelete: Cascade)
+  civilianWord    String
+  undercoverWord  String
+  difficulty      Int      @default(2)
+  tags            String[] @default([])
+  createdAt       DateTime @default(now())
+  games           Game[]
+
+  @@index([wordPackId])
+}
+
+model GameEvent {
+  id        String   @id @default(cuid())
+  gameId    String
+  game      Game     @relation(fields: [gameId], references: [id], onDelete: Cascade)
+  type      String
+  payload   Json
+  createdAt DateTime @default(now())
+}
