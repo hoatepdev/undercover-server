@@ -1,15 +1,17 @@
 import { Body, Controller, Get, Param, Patch, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ThrottlerGuard } from '@nestjs/throttler';
 import { CurrentSession, CurrentSession as Session } from '@/common/current-session.decorator';
 import { JwtAuthGuard } from '@/modules/auth/jwt-auth.guard';
 import { RoomsService } from './rooms.service';
 import { CreateRoomDto } from './dto/create-room.dto';
 import { JoinRoomDto } from './dto/join-room.dto';
+import { ReadyDto } from './dto/ready.dto';
 import { UpdateRoomSettingsDto } from './dto/update-room-settings.dto';
 
 @ApiTags('rooms')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(ThrottlerGuard, JwtAuthGuard)
 @Controller('rooms')
 export class RoomsController {
   constructor(private readonly roomsService: RoomsService) {}
@@ -35,7 +37,7 @@ export class RoomsController {
   }
 
   @Post(':code/ready')
-  ready(@Param('code') code: string, @Body('ready') ready: boolean, @Session() session: CurrentSession) {
-    return this.roomsService.setReady(code, ready, session.guestSessionId);
+  ready(@Param('code') code: string, @Body() dto: ReadyDto, @Session() session: CurrentSession) {
+    return this.roomsService.setReady(code, dto.ready, session.guestSessionId);
   }
 }

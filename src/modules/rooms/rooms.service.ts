@@ -1,5 +1,6 @@
 import { randomInt } from 'node:crypto';
-import { Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable } from '@nestjs/common';
+import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { AppError } from '@/common/app-error';
 import { AppErrorCode, RoomState, RoomStatus, TiePolicy } from '@/common/enums';
@@ -22,6 +23,8 @@ interface RoomPlayerRecord {
   connected: boolean;
   joinedAt: Date;
 }
+
+type PrismaClientLike = PrismaService | Prisma.TransactionClient;
 
 const ROOM_CODE_ALPHABET = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
 
@@ -70,136 +73,160 @@ export class RoomsService {
   }
 
   async joinRoom(dto: JoinRoomDto, guestSessionId: string) {
-    const roomCode = dto.code.trim().toUpperCase();
+    const roomCode = this.normalizeRoomCode(dto.code);
     const playerName = dto.playerName.trim();
 
     if (!playerName) {
       throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Tên người chơi không được để trống.');
     }
 
-    const room = await this.prisma.room.findUnique({
-      where: { code: roomCode },
-      include: { players: true },
+    await this.prisma.withAdvisoryTransactionLock(this.roomLockKey(roomCode), async (tx) => {
+      const room = await tx.room.findUnique({
+        where: { code: roomCode },
+        include: { players: true },
+      });
+
+      if (!room) {
+        throw new AppError(AppErrorCode.ROOM_NOT_FOUND, 'Không tìm thấy phòng.');
+      }
+
+      if (room.status !== RoomStatus.WAITING) {
+        throw new AppError(AppErrorCode.ROOM_ALREADY_STARTED, 'Phòng đã bắt đầu.');
+      }
+
+      if (room.players.length >= 10) {
+        throw new AppError(AppErrorCode.ROOM_FULL, 'Phòng đã đầy.');
+      }
+
+      const existing = (room.players as Array<RoomPlayerRecord>).find(
+        (player) => player.guestSessionId === guestSessionId,
+      );
+
+      if (existing) {
+        return;
+      }
+
+      const duplicatedName = (room.players as Array<RoomPlayerRecord>).some(
+        (player) => player.name.toLowerCase() === playerName.toLowerCase(),
+      );
+
+      if (duplicatedName) {
+        throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Tên này đã có trong phòng.');
+      }
+
+      try {
+        await tx.roomPlayer.create({
+          data: {
+            roomId: room.id,
+            guestSessionId,
+            name: playerName,
+            avatarSeed: playerName,
+          },
+        });
+      } catch (error) {
+        if (this.isUniqueConstraintError(error)) {
+          throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Tên này đã có trong phòng.');
+        }
+        throw error;
+      }
     });
 
-    if (!room) {
-      throw new AppError(AppErrorCode.ROOM_NOT_FOUND, 'Không tìm thấy phòng.');
-    }
-
-    if (room.status !== RoomStatus.WAITING) {
-      throw new AppError(AppErrorCode.ROOM_ALREADY_STARTED, 'Phòng đã bắt đầu.');
-    }
-
-    if (room.players.length >= 10) {
-      throw new AppError(AppErrorCode.ROOM_FULL, 'Phòng đã đầy.');
-    }
-
-    const existing = (room.players as Array<RoomPlayerRecord>).find(
-      (player) => player.guestSessionId === guestSessionId,
-    );
-
-    if (existing) {
-      return this.getRoomSnapshot(room.code, guestSessionId);
-    }
-
-    const duplicatedName = (room.players as Array<RoomPlayerRecord>).some(
-      (player) => player.name.toLowerCase() === playerName.toLowerCase(),
-    );
-
-    if (duplicatedName) {
-      throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Tên này đã có trong phòng.');
-    }
-
-    await this.prisma.roomPlayer.create({
-      data: {
-        roomId: room.id,
-        guestSessionId,
-        name: playerName,
-        avatarSeed: playerName,
-      },
-    });
-
-    return this.getRoomSnapshot(room.code, guestSessionId);
+    return this.getRoomSnapshot(roomCode, guestSessionId);
   }
 
   async leaveRoom(codeValue: string, guestSessionId: string) {
-    const room = await this.prisma.room.findUnique({
-      where: { code: codeValue },
-      include: { players: { orderBy: { joinedAt: 'asc' } } },
-    });
+    const roomCode = this.normalizeRoomCode(codeValue);
 
-    if (!room) {
-      throw new AppError(AppErrorCode.ROOM_NOT_FOUND, 'Không tìm thấy phòng.');
-    }
-
-    this.assertRoomCanMutateBeforeGame(room);
-
-    const players = room.players as Array<RoomPlayerRecord>;
-    const leavingPlayer = players.find((player) => player.guestSessionId === guestSessionId);
-
-    if (!leavingPlayer) {
-      throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
-    }
-
-    await this.prisma.roomPlayer.delete({ where: { id: leavingPlayer.id } });
-
-    const remainingPlayers = players.filter((player) => player.id !== leavingPlayer.id);
-
-    if (remainingPlayers.length === 0) {
-      await this.prisma.room.update({
-        where: { id: room.id },
-        data: { status: RoomStatus.CANCELLED, state: RoomState.CANCELLED },
+    return this.prisma.withAdvisoryTransactionLock(this.roomLockKey(roomCode), async (tx) => {
+      const room = await tx.room.findUnique({
+        where: { code: roomCode },
+        include: { players: { orderBy: { joinedAt: 'asc' } } },
       });
-      return { left: true, roomCode: codeValue, snapshot: null };
-    }
 
-    if (room.hostPlayerId === leavingPlayer.id) {
-      await this.setHost(room.id, remainingPlayers[0].id);
-    }
+      if (!room) {
+        throw new AppError(AppErrorCode.ROOM_NOT_FOUND, 'Không tìm thấy phòng.');
+      }
 
-    return {
-      left: true,
-      roomCode: codeValue,
-      snapshot: await this.getRoomSnapshot(codeValue),
-    };
+      this.assertRoomCanMutateBeforeGame(room);
+
+      const players = room.players as Array<RoomPlayerRecord>;
+      const leavingPlayer = players.find((player) => player.guestSessionId === guestSessionId);
+
+      if (!leavingPlayer) {
+        throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
+      }
+
+      await tx.roomPlayer.delete({ where: { id: leavingPlayer.id } });
+
+      const remainingPlayers = players.filter((player) => player.id !== leavingPlayer.id);
+
+      if (remainingPlayers.length === 0) {
+        await tx.room.update({
+          where: { id: room.id },
+          data: { status: RoomStatus.CANCELLED, state: RoomState.CANCELLED },
+        });
+        return { left: true, roomCode, hasRemainingPlayers: false };
+      }
+
+      if (room.hostPlayerId === leavingPlayer.id) {
+        await this.setHost(room.id, remainingPlayers[0].id, tx);
+      }
+
+      return {
+        left: true,
+        roomCode,
+        hasRemainingPlayers: true,
+      };
+    });
   }
 
   async kickPlayer(codeValue: string, targetPlayerId: string, guestSessionId: string) {
-    const room = await this.requireHostRoom(codeValue, guestSessionId);
-    this.assertRoomCanMutateBeforeGame(room);
+    const roomCode = this.normalizeRoomCode(codeValue);
 
-    if (room.hostPlayerId === targetPlayerId) {
-      throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Host không thể tự loại mình.');
-    }
+    return this.prisma.withAdvisoryTransactionLock(this.roomLockKey(roomCode), async (tx) => {
+      const room = await this.requireHostRoom(roomCode, guestSessionId, tx);
+      this.assertRoomCanMutateBeforeGame(room);
 
-    const target = (room.players as Array<RoomPlayerRecord>).find(
-      (player) => player.id === targetPlayerId,
-    );
+      if (room.hostPlayerId === targetPlayerId) {
+        throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Host không thể tự loại mình.');
+      }
 
-    if (!target) {
-      throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
-    }
+      const target = (room.players as Array<RoomPlayerRecord>).find(
+        (player) => player.id === targetPlayerId,
+      );
 
-    await this.prisma.roomPlayer.delete({ where: { id: target.id } });
+      if (!target) {
+        throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
+      }
 
-    return this.getRoomSnapshot(codeValue, guestSessionId);
+      await tx.roomPlayer.delete({ where: { id: target.id } });
+
+      return {
+        roomCode,
+        kickedGuestSessionId: target.guestSessionId,
+      };
+    });
   }
 
   async transferHost(codeValue: string, targetPlayerId: string, guestSessionId: string) {
-    const room = await this.requireHostRoom(codeValue, guestSessionId);
-    this.assertRoomCanMutateBeforeGame(room);
+    const roomCode = this.normalizeRoomCode(codeValue);
 
-    const target = (room.players as Array<RoomPlayerRecord>).find(
-      (player) => player.id === targetPlayerId,
-    );
+    await this.prisma.withAdvisoryTransactionLock(this.roomLockKey(roomCode), async (tx) => {
+      const room = await this.requireHostRoom(roomCode, guestSessionId, tx);
+      this.assertRoomCanMutateBeforeGame(room);
 
-    if (!target) {
-      throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
-    }
+      const target = (room.players as Array<RoomPlayerRecord>).find(
+        (player) => player.id === targetPlayerId,
+      );
 
-    await this.setHost(room.id, targetPlayerId);
+      if (!target) {
+        throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
+      }
 
-    return this.getRoomSnapshot(codeValue, guestSessionId);
+      await this.setHost(room.id, targetPlayerId, tx);
+    });
+
+    return this.getRoomSnapshot(roomCode, guestSessionId);
   }
 
   async updateSettings(
@@ -207,52 +234,60 @@ export class RoomsService {
     dto: UpdateRoomSettingsDto,
     guestSessionId: string,
   ) {
-    const room = await this.requireHostRoom(codeValue, guestSessionId);
-    this.assertRoomCanMutateBeforeGame(room);
+    const roomCode = this.normalizeRoomCode(codeValue);
 
-    const nextSettings = { ...(room.settings as unknown as GameSettings), ...dto };
+    await this.prisma.withAdvisoryTransactionLock(this.roomLockKey(roomCode), async (tx) => {
+      const room = await this.requireHostRoom(roomCode, guestSessionId, tx);
+      this.assertRoomCanMutateBeforeGame(room);
 
-    if (nextSettings.tiePolicy === TiePolicy.HOST_DECIDES) {
-      throw new AppError(
-        AppErrorCode.INVALID_GAME_ACTION,
-        'Chế độ host quyết định khi hòa chưa được hỗ trợ.',
-      );
-    }
+      const nextSettings = { ...(room.settings as unknown as GameSettings), ...dto };
 
-    await this.prisma.room.update({
-      where: { id: room.id },
-      data: { settings: nextSettings, state: RoomState.CONFIGURING },
+      if (nextSettings.tiePolicy === TiePolicy.HOST_DECIDES) {
+        throw new AppError(
+          AppErrorCode.INVALID_GAME_ACTION,
+          'Chế độ host quyết định khi hòa chưa được hỗ trợ.',
+        );
+      }
+
+      await tx.room.update({
+        where: { id: room.id },
+        data: { settings: nextSettings, state: RoomState.CONFIGURING },
+      });
     });
 
-    return this.getRoomSnapshot(codeValue, guestSessionId);
+    return this.getRoomSnapshot(roomCode, guestSessionId);
   }
 
   async setReady(codeValue: string, ready: boolean, guestSessionId: string) {
-    const room = await this.prisma.room.findUnique({
-      where: { code: codeValue },
-      include: { players: true },
+    const roomCode = this.normalizeRoomCode(codeValue);
+
+    await this.prisma.withAdvisoryTransactionLock(this.roomLockKey(roomCode), async (tx) => {
+      const room = await tx.room.findUnique({
+        where: { code: roomCode },
+        include: { players: true },
+      });
+
+      if (!room) {
+        throw new AppError(AppErrorCode.ROOM_NOT_FOUND, 'Không tìm thấy phòng.');
+      }
+
+      this.assertRoomCanMutateBeforeGame(room);
+
+      const player = (room.players as Array<RoomPlayerRecord>).find(
+        (item) => item.guestSessionId === guestSessionId,
+      );
+
+      if (!player) {
+        throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
+      }
+
+      await tx.roomPlayer.update({
+        where: { id: player.id },
+        data: { isReady: ready },
+      });
     });
 
-    if (!room) {
-      throw new AppError(AppErrorCode.ROOM_NOT_FOUND, 'Không tìm thấy phòng.');
-    }
-
-    this.assertRoomCanMutateBeforeGame(room);
-
-    const player = (room.players as Array<RoomPlayerRecord>).find(
-      (item) => item.guestSessionId === guestSessionId,
-    );
-
-    if (!player) {
-      throw new AppError(AppErrorCode.PLAYER_NOT_FOUND, 'Không tìm thấy người chơi.');
-    }
-
-    await this.prisma.roomPlayer.update({
-      where: { id: player.id },
-      data: { isReady: ready },
-    });
-
-    return this.getRoomSnapshot(codeValue, guestSessionId);
+    return this.getRoomSnapshot(roomCode, guestSessionId);
   }
 
   async setPresenceForGuestSession(
@@ -280,8 +315,9 @@ export class RoomsService {
   }
 
   async getRoomSnapshot(codeValue: string, guestSessionId: string) {
+    const roomCode = this.normalizeRoomCode(codeValue);
     const room = await this.prisma.room.findUnique({
-      where: { code: codeValue },
+      where: { code: roomCode },
       include: {
         players: { orderBy: { joinedAt: 'asc' } },
         games: { orderBy: { startedAt: 'desc' }, take: 1 },
@@ -296,7 +332,11 @@ export class RoomsService {
     const viewer = players.find((player) => player.guestSessionId === guestSessionId);
 
     if (!viewer) {
-      throw new AppError(AppErrorCode.FORBIDDEN, 'Bạn không phải thành viên của phòng này.');
+      throw new AppError(
+        AppErrorCode.FORBIDDEN,
+        'Bạn không phải thành viên của phòng này.',
+        HttpStatus.FORBIDDEN,
+      );
     }
 
     return {
@@ -319,9 +359,14 @@ export class RoomsService {
     };
   }
 
-  async requireHostRoom(codeValue: string, guestSessionId: string) {
-    const room = await this.prisma.room.findUnique({
-      where: { code: codeValue },
+  async requireHostRoom(
+    codeValue: string,
+    guestSessionId: string,
+    client: PrismaClientLike = this.prisma,
+  ) {
+    const roomCode = this.normalizeRoomCode(codeValue);
+    const room = await client.room.findUnique({
+      where: { code: roomCode },
       include: { players: true },
     });
 
@@ -350,6 +395,14 @@ export class RoomsService {
     }
   }
 
+  private normalizeRoomCode(codeValue: string): string {
+    return codeValue.trim().toUpperCase();
+  }
+
+  private roomLockKey(roomCode: string): string {
+    return `room:${roomCode}`;
+  }
+
   private assertRoomCanMutateBeforeGame(room: { status: string; state: string }): void {
     if (
       room.status !== RoomStatus.WAITING ||
@@ -362,21 +415,41 @@ export class RoomsService {
     }
   }
 
-  private async setHost(roomId: string, targetPlayerId: string): Promise<void> {
-    await this.prisma.$transaction([
-      this.prisma.roomPlayer.updateMany({
-        where: { roomId },
-        data: { isHost: false },
-      }),
-      this.prisma.roomPlayer.update({
-        where: { id: targetPlayerId },
-        data: { isHost: true, isReady: true },
-      }),
-      this.prisma.room.update({
-        where: { id: roomId },
-        data: { hostPlayerId: targetPlayerId },
-      }),
-    ]);
+  private async setHost(
+    roomId: string,
+    targetPlayerId: string,
+    client: PrismaClientLike = this.prisma,
+  ): Promise<void> {
+    if (client === this.prisma) {
+      await this.prisma.$transaction([
+        this.prisma.roomPlayer.updateMany({
+          where: { roomId },
+          data: { isHost: false },
+        }),
+        this.prisma.roomPlayer.update({
+          where: { id: targetPlayerId },
+          data: { isHost: true, isReady: true },
+        }),
+        this.prisma.room.update({
+          where: { id: roomId },
+          data: { hostPlayerId: targetPlayerId },
+        }),
+      ]);
+      return;
+    }
+
+    await client.roomPlayer.updateMany({
+      where: { roomId },
+      data: { isHost: false },
+    });
+    await client.roomPlayer.update({
+      where: { id: targetPlayerId },
+      data: { isHost: true, isReady: true },
+    });
+    await client.room.update({
+      where: { id: roomId },
+      data: { hostPlayerId: targetPlayerId },
+    });
   }
 
   private async uniqueRoomCode(): Promise<string> {
@@ -389,5 +462,14 @@ export class RoomsService {
     }
 
     throw new Error('Could not generate room code.');
+  }
+
+  private isUniqueConstraintError(error: unknown): boolean {
+    return (
+      typeof error === 'object' &&
+      error !== null &&
+      'code' in error &&
+      (error as { code?: string }).code === 'P2002'
+    );
   }
 }

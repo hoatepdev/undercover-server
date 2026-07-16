@@ -4,7 +4,8 @@ import { StateTransitionService } from '@/modules/games/domain/state-transition.
 import { VotingService } from '@/modules/games/domain/voting.service';
 import { WinConditionService } from '@/modules/games/domain/win-condition.service';
 import { GamesService } from '@/modules/games/games.service';
-import { Role, RoomState, Winner } from '@/common/enums';
+import { RoomsService } from '@/modules/rooms/rooms.service';
+import { Role, RoomState, RoomStatus, Winner } from '@/common/enums';
 
 describe('game domain services', () => {
   it('assigns the requested roles', () => {
@@ -117,5 +118,79 @@ describe('game domain services', () => {
       where: { wordPack: { language: 'vi', id: 'pack-1' } },
     });
     jest.restoreAllMocks();
+  });
+});
+
+describe('RoomsService leaveRoom', () => {
+  const baseRoom = {
+    id: 'room-1',
+    code: 'ROOM1',
+    status: RoomStatus.WAITING,
+    state: RoomState.WAITING,
+    hostPlayerId: 'player-host',
+  };
+
+  const hostPlayer = {
+    id: 'player-host',
+    guestSessionId: 'session-host',
+    name: 'Host',
+    avatarSeed: 'Host',
+    isHost: true,
+    isReady: true,
+    connected: true,
+    joinedAt: new Date('2026-07-16T00:00:00.000Z'),
+  };
+
+  const guestPlayer = {
+    id: 'player-guest',
+    guestSessionId: 'session-guest',
+    name: 'Guest',
+    avatarSeed: 'Guest',
+    isHost: false,
+    isReady: false,
+    connected: true,
+    joinedAt: new Date('2026-07-16T00:01:00.000Z'),
+  };
+
+  it('does not request a viewer snapshot after removing a non-last player', async () => {
+    const prisma = {
+      room: {
+        findUnique: jest.fn().mockResolvedValue({ ...baseRoom, players: [hostPlayer, guestPlayer] }),
+      },
+      roomPlayer: { delete: jest.fn().mockResolvedValue(guestPlayer) },
+    };
+    const service = new RoomsService(prisma as never);
+    const getRoomSnapshot = jest.spyOn(service, 'getRoomSnapshot');
+
+    await expect(service.leaveRoom('ROOM1', 'session-guest')).resolves.toEqual({
+      left: true,
+      roomCode: 'ROOM1',
+      hasRemainingPlayers: true,
+    });
+
+    expect(prisma.roomPlayer.delete).toHaveBeenCalledWith({ where: { id: 'player-guest' } });
+    expect(getRoomSnapshot).not.toHaveBeenCalled();
+  });
+
+  it('cancels the room when the last player leaves', async () => {
+    const prisma = {
+      room: {
+        findUnique: jest.fn().mockResolvedValue({ ...baseRoom, players: [hostPlayer] }),
+        update: jest.fn().mockResolvedValue({}),
+      },
+      roomPlayer: { delete: jest.fn().mockResolvedValue(hostPlayer) },
+    };
+    const service = new RoomsService(prisma as never);
+
+    await expect(service.leaveRoom('ROOM1', 'session-host')).resolves.toEqual({
+      left: true,
+      roomCode: 'ROOM1',
+      hasRemainingPlayers: false,
+    });
+
+    expect(prisma.room.update).toHaveBeenCalledWith({
+      where: { id: 'room-1' },
+      data: { status: RoomStatus.CANCELLED, state: RoomState.CANCELLED },
+    });
   });
 });
