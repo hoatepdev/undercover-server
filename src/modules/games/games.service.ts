@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { HttpStatus, Injectable } from '@nestjs/common';
 import { Prisma } from '@prisma/client';
 import { PrismaService } from '@/prisma/prisma.service';
 import { AppError } from '@/common/app-error';
@@ -21,7 +21,7 @@ interface RoomPlayerRecord {
 interface GamePlayerRecord {
   id: string;
   playerId: string;
-  role: Role;
+  role: Role | string;
   secretWord: string | null;
   alive: boolean;
   roleSeen: boolean;
@@ -54,6 +54,8 @@ interface VoteSummaryRecord {
   isTie?: boolean;
 }
 
+type PrismaClientLike = PrismaService | Prisma.TransactionClient;
+
 @Injectable()
 export class GamesService {
   constructor(
@@ -67,108 +69,112 @@ export class GamesService {
   ) {}
 
   async startGame(roomCode: string, guestSessionId: string) {
-    const room = await this.roomsService.requireHostRoom(roomCode, guestSessionId);
-    const players = room.players as RoomPlayerRecord[];
+    const normalizedRoomCode = this.normalizeRoomCode(roomCode);
+    const game = await this.prisma.withAdvisoryTransactionLock(
+      this.roomLockKey(normalizedRoomCode),
+      async (tx) => {
+        const room = await this.roomsService.requireHostRoom(normalizedRoomCode, guestSessionId, tx);
+        const players = room.players as RoomPlayerRecord[];
 
-    this.assertRoomReadyToStart(room);
+        this.assertRoomReadyToStart(room);
 
-    if (players.some((player) => !player.isReady)) {
-      throw new AppError(
-        AppErrorCode.PLAYER_NOT_READY,
-        'Tất cả người chơi phải sẵn sàng.',
-      );
-    }
+        if (players.some((player) => !player.isReady)) {
+          throw new AppError(
+            AppErrorCode.PLAYER_NOT_READY,
+            'Tất cả người chơi phải sẵn sàng.',
+          );
+        }
 
-    const settings = room.settings as unknown as GameSettings;
-    if (settings.tiePolicy === TiePolicy.HOST_DECIDES) {
-      throw new AppError(
-        AppErrorCode.INVALID_GAME_ACTION,
-        'Chế độ host quyết định khi hòa chưa được hỗ trợ.',
-      );
-    }
-    this.roomsService.validateStartSettings(settings, players.length);
+        const settings = room.settings as unknown as GameSettings;
+        if (settings.tiePolicy === TiePolicy.HOST_DECIDES) {
+          throw new AppError(
+            AppErrorCode.INVALID_GAME_ACTION,
+            'Chế độ host quyết định khi hòa chưa được hỗ trợ.',
+          );
+        }
+        this.roomsService.validateStartSettings(settings, players.length);
 
-    const pair = await this.pickWordPair(room.id, settings.wordPackId, settings.language);
-    const assignments = this.roles.assignRoles({
-      playerIds: players.map((player) => player.id),
-      civilianCount: settings.civilianCount,
-      undercoverCount: settings.undercoverCount,
-      hasMrWhite: settings.hasMrWhite,
-    });
-
-    const game = await this.prisma.$transaction(async (tx) => {
-      const currentRoom = await tx.room.findUniqueOrThrow({
-        where: { id: room.id },
-        include: { players: true },
-      });
-      this.assertRoomReadyToStart(currentRoom);
-
-      const activeGame = await tx.game.findFirst({
-        where: {
-          roomId: room.id,
-          state: { notIn: [RoomState.GAME_OVER, RoomState.CANCELLED] },
-        },
-      });
-
-      if (activeGame) {
-        throw new AppError(AppErrorCode.ROOM_ALREADY_STARTED, 'Phòng đã có trận đang diễn ra.');
-      }
-
-      const createdGame = await tx.game.create({
-        data: {
-          roomId: room.id,
-          wordPairId: pair.id,
-          state: RoomState.REVEALING_ROLES,
-          civilianWord: pair.civilianWord,
-          undercoverWord: pair.undercoverWord,
-          players: {
-            create: assignments.map((assignment) => ({
-              playerId: assignment.playerId,
-              role: assignment.role,
-              secretWord:
-                assignment.role === Role.CIVILIAN
-                  ? pair.civilianWord
-                  : assignment.role === Role.UNDERCOVER
-                    ? pair.undercoverWord
-                    : null,
-            })),
+        const activeGame = await tx.game.findFirst({
+          where: {
+            roomId: room.id,
+            state: { notIn: [RoomState.GAME_OVER, RoomState.CANCELLED] },
           },
-          rounds: { create: { roundNumber: 1 } },
-          events: {
-            create: {
-              type: 'GAME_STARTED',
-              payload: { playerCount: players.length },
+        });
+
+        if (activeGame) {
+          throw new AppError(AppErrorCode.ROOM_ALREADY_STARTED, 'Phòng đã có trận đang diễn ra.');
+        }
+
+        const pair = await this.pickWordPair(room.id, settings.wordPackId, settings.language, tx);
+        const assignments = this.roles.assignRoles({
+          playerIds: players.map((player) => player.id),
+          civilianCount: settings.civilianCount,
+          undercoverCount: settings.undercoverCount,
+          hasMrWhite: settings.hasMrWhite,
+        });
+
+        const createdGame = await tx.game.create({
+          data: {
+            roomId: room.id,
+            wordPairId: pair.id,
+            state: RoomState.REVEALING_ROLES,
+            civilianWord: pair.civilianWord,
+            undercoverWord: pair.undercoverWord,
+            players: {
+              create: assignments.map((assignment) => ({
+                playerId: assignment.playerId,
+                role: assignment.role,
+                secretWord:
+                  assignment.role === Role.CIVILIAN
+                    ? pair.civilianWord
+                    : assignment.role === Role.UNDERCOVER
+                      ? pair.undercoverWord
+                      : null,
+              })),
+            },
+            rounds: { create: { roundNumber: 1 } },
+            events: {
+              create: {
+                type: 'GAME_STARTED',
+                payload: { playerCount: players.length },
+              },
             },
           },
-        },
-        include: { players: true, rounds: true },
-      });
+          include: { players: true, rounds: true },
+        });
 
-      this.transitions.assertTransition(currentRoom.state as RoomState, RoomState.REVEALING_ROLES);
-      await tx.room.update({
-        where: { id: room.id },
-        data: {
-          status: RoomStatus.IN_GAME,
-          state: RoomState.REVEALING_ROLES,
-        },
-      });
+        this.transitions.assertTransition(room.state as RoomState, RoomState.REVEALING_ROLES);
+        await tx.room.update({
+          where: { id: room.id },
+          data: {
+            status: RoomStatus.IN_GAME,
+            state: RoomState.REVEALING_ROLES,
+          },
+        });
 
-      await this.createTurns(createdGame.id, 1, tx);
-      return createdGame;
-    });
+        await this.createTurns(createdGame.id, 1, tx);
+        return createdGame;
+      },
+    );
 
     return this.getPublicGameSnapshot(game.id, guestSessionId);
   }
 
   async markRoleSeen(gameId: string, guestSessionId: string) {
-    const player = await this.findGamePlayer(gameId, guestSessionId);
-
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withAdvisoryTransactionLock(this.gameLockKey(gameId), async (tx) => {
+      const player = await this.findGamePlayer(gameId, guestSessionId, tx);
       const game = await tx.game.findUniqueOrThrow({ where: { id: gameId } });
-      this.requireGameState(game, [RoomState.REVEALING_ROLES]);
+      const actorState = await tx.gamePlayer.findUniqueOrThrow({ where: { id: player.gamePlayerId } });
 
-      await tx.gamePlayer.update({
-        where: { id: player.gamePlayerId },
+      if (game.state !== RoomState.REVEALING_ROLES) {
+        if (actorState.roleSeen) {
+          return;
+        }
+        this.requireGameState(game, [RoomState.REVEALING_ROLES]);
+      }
+
+      await tx.gamePlayer.updateMany({
+        where: { id: player.gamePlayerId, roleSeen: false },
         data: { roleSeen: true },
       });
 
@@ -190,9 +196,8 @@ export class GamesService {
   }
 
   async completeTurn(gameId: string, guestSessionId: string) {
-    const actor = await this.findGamePlayer(gameId, guestSessionId);
-
-    await this.prisma.$transaction(async (tx) => {
+    await this.prisma.withAdvisoryTransactionLock(this.gameLockKey(gameId), async (tx) => {
+      const actor = await this.findGamePlayer(gameId, guestSessionId, tx);
       const game = await tx.game.findUniqueOrThrow({ where: { id: gameId } });
       this.requireGameState(game, [RoomState.DISCUSSING]);
 
@@ -246,119 +251,122 @@ export class GamesService {
   }
 
   async vote(gameId: string, targetPlayerId: string, guestSessionId: string) {
-    const actor = await this.findGamePlayer(gameId, guestSessionId);
-    const game = await this.prisma.game.findUniqueOrThrow({
-      where: { id: gameId },
-      include: { players: true },
-    });
-
-    if (game.state !== RoomState.VOTING) {
-      throw new AppError(
-        AppErrorCode.INVALID_ROOM_STATE,
-        'Chưa đến giai đoạn bỏ phiếu.',
-      );
-    }
-
-    const alivePlayerIds = (game.players as Array<GamePlayerRecord>)
-      .filter((player) => player.alive)
-      .map((player) => player.playerId);
-
-    const existingVotes = (await this.prisma.vote.findMany({
-      where: { gameId, roundNumber: game.roundNumber },
-    })) as Array<VoteRecord>;
-
-    try {
-      this.voting.validateVote(
-        { voterPlayerId: actor.playerId, targetPlayerId },
-        alivePlayerIds,
-        existingVotes.map((vote) => vote.voterPlayerId),
-      );
-    } catch (error) {
-      throw new AppError(
-        AppErrorCode.INVALID_VOTE,
-        error instanceof Error ? error.message : 'Phiếu không hợp lệ.',
-      );
-    }
-
-    try {
-      await this.prisma.vote.create({
-        data: {
-          gameId,
-          roundNumber: game.roundNumber,
-          voterPlayerId: actor.playerId,
-          targetPlayerId,
-        },
+    await this.prisma.withAdvisoryTransactionLock(this.gameLockKey(gameId), async (tx) => {
+      const actor = await this.findGamePlayer(gameId, guestSessionId, tx);
+      const game = await tx.game.findUniqueOrThrow({
+        where: { id: gameId },
+        include: { players: true, votes: true, room: true },
       });
-    } catch (error) {
-      if (this.isUniqueConstraintError(error)) {
-        throw new AppError(AppErrorCode.ALREADY_VOTED, 'Bạn đã bỏ phiếu trong vòng này.');
+
+      if (game.state !== RoomState.VOTING) {
+        throw new AppError(
+          AppErrorCode.INVALID_ROOM_STATE,
+          'Chưa đến giai đoạn bỏ phiếu.',
+        );
       }
-      throw error;
-    }
 
-    const votes = await this.prisma.vote.findMany({
-      where: { gameId, roundNumber: game.roundNumber },
+      const alivePlayerIds = (game.players as Array<GamePlayerRecord>)
+        .filter((player) => player.alive)
+        .map((player) => player.playerId);
+      const existingVotes = (game.votes as Array<VoteRecord>).filter(
+        (vote) => vote.roundNumber === game.roundNumber,
+      );
+
+      try {
+        this.voting.validateVote(
+          { voterPlayerId: actor.playerId, targetPlayerId },
+          alivePlayerIds,
+          existingVotes.map((vote) => vote.voterPlayerId),
+        );
+      } catch (error) {
+        throw new AppError(
+          AppErrorCode.INVALID_VOTE,
+          error instanceof Error ? error.message : 'Phiếu không hợp lệ.',
+        );
+      }
+
+      try {
+        await tx.vote.create({
+          data: {
+            gameId,
+            roundNumber: game.roundNumber,
+            voterPlayerId: actor.playerId,
+            targetPlayerId,
+          },
+        });
+      } catch (error) {
+        if (this.isUniqueConstraintError(error)) {
+          throw new AppError(AppErrorCode.ALREADY_VOTED, 'Bạn đã bỏ phiếu trong vòng này.');
+        }
+        throw error;
+      }
+
+      const voteCount = await tx.vote.count({
+        where: { gameId, roundNumber: game.roundNumber },
+      });
+
+      if (voteCount >= alivePlayerIds.length) {
+        await this.resolveVoteInTransaction(tx, gameId);
+      }
     });
-
-    if (votes.length >= alivePlayerIds.length) {
-      await this.resolveVote(gameId);
-    }
 
     return this.getPublicGameSnapshot(gameId, guestSessionId);
   }
 
   async advanceGame(gameId: string, guestSessionId: string) {
-    const game = await this.prisma.game.findUniqueOrThrow({
-      where: { id: gameId },
-      include: { room: true },
-    });
-    await this.roomsService.requireHostRoom(game.room.code, guestSessionId);
+    await this.prisma.withAdvisoryTransactionLock(this.gameLockKey(gameId), async (tx) => {
+      const game = await tx.game.findUniqueOrThrow({
+        where: { id: gameId },
+        include: { room: { include: { players: true } }, players: true, rounds: true },
+      });
+      this.requireRoomHost(game.room, guestSessionId);
 
-    if (game.state === RoomState.VOTE_RESULT) {
-      await this.advanceAfterVoteResult(gameId);
-    } else if (game.state === RoomState.ROUND_END) {
-      await this.advanceAfterRoundEnd(gameId);
-    } else {
-      throw new AppError(AppErrorCode.INVALID_ROOM_STATE, 'Chưa thể tiếp tục trận ở giai đoạn này.');
-    }
+      if (game.state === RoomState.VOTE_RESULT) {
+        await this.advanceAfterVoteResultInTransaction(tx, game);
+      } else if (game.state === RoomState.ROUND_END) {
+        await this.advanceAfterRoundEndInTransaction(tx, game);
+      } else {
+        throw new AppError(AppErrorCode.INVALID_ROOM_STATE, 'Chưa thể tiếp tục trận ở giai đoạn này.');
+      }
+    });
 
     return this.getPublicGameSnapshot(gameId, guestSessionId);
   }
 
   async submitMrWhiteGuess(gameId: string, guess: string, guestSessionId: string) {
-    const actor = await this.findGamePlayer(gameId, guestSessionId);
-    const game = await this.prisma.game.findUniqueOrThrow({
-      where: { id: gameId },
-      include: { room: true, players: true },
-    });
-    this.requireGameState(game, [RoomState.MR_WHITE_GUESS]);
+    await this.prisma.withAdvisoryTransactionLock(this.gameLockKey(gameId), async (tx) => {
+      const actor = await this.findGamePlayer(gameId, guestSessionId, tx);
+      const game = await tx.game.findUniqueOrThrow({
+        where: { id: gameId },
+        include: { room: true, players: true },
+      });
+      this.requireGameState(game, [RoomState.MR_WHITE_GUESS]);
 
-    const settings = game.room.settings as unknown as GameSettings;
-    if (!settings.allowMrWhiteGuess) {
-      throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Mr. White không được đoán trong phòng này.');
-    }
+      const settings = game.room.settings as unknown as GameSettings;
+      if (!settings.allowMrWhiteGuess) {
+        throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Mr. White không được đoán trong phòng này.');
+      }
 
-    const normalizedGuess = guess.trim();
-    if (!normalizedGuess) {
-      throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Đáp án không được để trống.');
-    }
+      const normalizedGuess = guess.trim();
+      if (!normalizedGuess) {
+        throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Đáp án không được để trống.');
+      }
 
-    const actorState = (game.players as Array<GamePlayerRecord>).find(
-      (player) => player.playerId === actor.playerId,
-    );
+      const actorState = (game.players as Array<GamePlayerRecord>).find(
+        (player) => player.playerId === actor.playerId,
+      );
 
-    if (
-      !actorState ||
-      actorState.role !== Role.MR_WHITE ||
-      actorState.alive ||
-      actorState.eliminatedRound !== game.roundNumber
-    ) {
-      throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Chỉ Mr. White vừa bị loại mới được đoán.');
-    }
+      if (
+        !actorState ||
+        actorState.role !== Role.MR_WHITE ||
+        actorState.alive ||
+        actorState.eliminatedRound !== game.roundNumber
+      ) {
+        throw new AppError(AppErrorCode.INVALID_GAME_ACTION, 'Chỉ Mr. White vừa bị loại mới được đoán.');
+      }
 
-    const correct = this.mrWhite.isCorrectGuess(normalizedGuess, game.civilianWord);
+      const correct = this.mrWhite.isCorrectGuess(normalizedGuess, game.civilianWord);
 
-    await this.prisma.$transaction(async (tx) => {
       this.transitions.assertTransition(RoomState.MR_WHITE_GUESS, RoomState.GAME_OVER);
       await tx.game.update({
         where: { id: gameId },
@@ -426,7 +434,11 @@ export class GamesService {
     const viewer = roomPlayers.find((player) => player.guestSessionId === guestSessionId);
 
     if (!viewer) {
-      throw new AppError(AppErrorCode.FORBIDDEN, 'Bạn không phải thành viên của trò chơi này.');
+      throw new AppError(
+        AppErrorCode.FORBIDDEN,
+        'Bạn không phải thành viên của trò chơi này.',
+        HttpStatus.FORBIDDEN,
+      );
     }
 
     const gamePlayers = game.players as Array<GamePlayerRecord & { player: RoomPlayerRecord }>;
@@ -495,198 +507,198 @@ export class GamesService {
     };
   }
 
-  private async resolveVote(gameId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      const game = await tx.game.findUniqueOrThrow({
-        where: { id: gameId },
-        include: { players: true, votes: true, room: true },
-      });
+  private async resolveVoteInTransaction(
+    tx: Prisma.TransactionClient,
+    gameId: string,
+  ): Promise<void> {
+    const game = await tx.game.findUniqueOrThrow({
+      where: { id: gameId },
+      include: { players: true, votes: true, room: true },
+    });
 
-      if (game.state !== RoomState.VOTING) {
-        return;
-      }
+    if (game.state !== RoomState.VOTING) {
+      return;
+    }
 
-      const votes = (game.votes as Array<VoteRecord>)
-        .filter((vote) => vote.roundNumber === game.roundNumber)
-        .map((vote) => ({
-          voterPlayerId: vote.voterPlayerId,
-          targetPlayerId: vote.targetPlayerId,
-        }));
+    const votes = (game.votes as Array<VoteRecord>)
+      .filter((vote) => vote.roundNumber === game.roundNumber)
+      .map((vote) => ({
+        voterPlayerId: vote.voterPlayerId,
+        targetPlayerId: vote.targetPlayerId,
+      }));
 
-      const result = this.voting.resolve(votes);
+    const result = this.voting.resolve(votes);
 
-      if (result.eliminatedPlayerId) {
-        await tx.gamePlayer.update({
-          where: {
-            gameId_playerId: {
-              gameId,
-              playerId: result.eliminatedPlayerId,
-            },
+    if (result.eliminatedPlayerId) {
+      await tx.gamePlayer.update({
+        where: {
+          gameId_playerId: {
+            gameId,
+            playerId: result.eliminatedPlayerId,
           },
-          data: { alive: false, eliminatedRound: game.roundNumber },
-        });
-      }
-
-      await tx.gameRound.update({
-        where: { gameId_roundNumber: { gameId, roundNumber: game.roundNumber } },
-        data: {
-          eliminatedPlayerId: result.eliminatedPlayerId,
-          voteSummary: result as unknown as Prisma.InputJsonValue,
         },
+        data: { alive: false, eliminatedRound: game.roundNumber },
       });
+    }
 
-      await this.transitionGameAndRoom(tx, {
-        gameId,
-        roomId: game.roomId,
-        from: RoomState.VOTING,
-        to: RoomState.VOTE_RESULT,
-      });
+    await tx.gameRound.update({
+      where: { gameId_roundNumber: { gameId, roundNumber: game.roundNumber } },
+      data: {
+        eliminatedPlayerId: result.eliminatedPlayerId,
+        voteSummary: result as unknown as Prisma.InputJsonValue,
+      },
+    });
+
+    await this.transitionGameAndRoom(tx, {
+      gameId,
+      roomId: game.roomId,
+      from: RoomState.VOTING,
+      to: RoomState.VOTE_RESULT,
     });
   }
 
-  private async advanceAfterVoteResult(gameId: string): Promise<void> {
-    const game = await this.prisma.game.findUniqueOrThrow({
-      where: { id: gameId },
-      include: { players: true, room: true, rounds: true },
-    });
+  private async advanceAfterVoteResultInTransaction(
+    tx: Prisma.TransactionClient,
+    game: {
+      id: string;
+      roomId: string;
+      state: string;
+      roundNumber: number;
+      room: { settings: unknown };
+      rounds: Array<{ roundNumber: number; voteSummary: Prisma.JsonValue | null }>;
+      players: Array<GamePlayerRecord>;
+    },
+  ): Promise<void> {
     this.requireGameState(game, [RoomState.VOTE_RESULT]);
 
     const settings = game.room.settings as unknown as GameSettings;
-    const currentRound = game.rounds.find(
-      (round: { roundNumber: number }) => round.roundNumber === game.roundNumber,
-    ) as { voteSummary: Prisma.JsonValue | null } | undefined;
+    const currentRound = game.rounds.find((round) => round.roundNumber === game.roundNumber);
     const voteSummary = currentRound?.voteSummary as VoteSummaryRecord | null | undefined;
     const eliminated = voteSummary?.eliminatedPlayerId
-      ? (game.players as Array<GamePlayerRecord>).find(
-          (player) => player.playerId === voteSummary.eliminatedPlayerId,
-        )
+      ? game.players.find((player) => player.playerId === voteSummary.eliminatedPlayerId)
       : undefined;
 
     if (eliminated?.role === Role.MR_WHITE && settings.allowMrWhiteGuess) {
-      await this.prisma.$transaction((tx) =>
-        this.transitionGameAndRoom(tx, {
-          gameId,
-          roomId: game.roomId,
-          from: RoomState.VOTE_RESULT,
-          to: RoomState.MR_WHITE_GUESS,
-        }),
-      );
+      await this.transitionGameAndRoom(tx, {
+        gameId: game.id,
+        roomId: game.roomId,
+        from: RoomState.VOTE_RESULT,
+        to: RoomState.MR_WHITE_GUESS,
+      });
       return;
     }
 
     const winner = this.win.evaluate(
-      (game.players as Array<GamePlayerRecord>).map((player) => ({
-        role: player.role,
-        alive: player.alive,
-      })),
+      game.players.map((player) => ({ role: player.role as Role, alive: player.alive })),
     );
 
     if (winner) {
-      await this.finishGame(gameId, game.roomId, RoomState.VOTE_RESULT, winner);
+      await this.finishGameInTransaction(tx, game.id, game.roomId, RoomState.VOTE_RESULT, winner);
       return;
     }
 
     const nextRound = game.roundNumber + 1;
 
     if (nextRound > settings.maxRounds) {
-      await this.finishByCurrentRoles(gameId, game.roomId, RoomState.VOTE_RESULT);
+      await this.finishByCurrentRolesInTransaction(tx, game.id, game.roomId, RoomState.VOTE_RESULT);
       return;
     }
 
-    await this.prisma.$transaction((tx) =>
-      this.transitionGameAndRoom(tx, {
-        gameId,
-        roomId: game.roomId,
-        from: RoomState.VOTE_RESULT,
-        to: RoomState.ROUND_END,
-      }),
-    );
-  }
-
-  private async advanceAfterRoundEnd(gameId: string): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      const game = await tx.game.findUniqueOrThrow({
-        where: { id: gameId },
-        include: { room: true, rounds: true, players: true },
-      });
-      this.requireGameState(game, [RoomState.ROUND_END]);
-
-      const settings = game.room.settings as unknown as GameSettings;
-      const currentRound = game.rounds.find(
-        (round: { roundNumber: number }) => round.roundNumber === game.roundNumber,
-      ) as { voteSummary: Prisma.JsonValue | null } | undefined;
-      const voteSummary = currentRound?.voteSummary as VoteSummaryRecord | null | undefined;
-      const nextRound = game.roundNumber + 1;
-      const nextState = voteSummary?.isTie && settings.tiePolicy === TiePolicy.REVOTE
-        ? RoomState.VOTING
-        : RoomState.DISCUSSING;
-
-      this.transitions.assertTransition(RoomState.ROUND_END, nextState);
-      const round = await tx.gameRound.create({
-        data: { gameId, roundNumber: nextRound },
-      });
-
-      if (nextState === RoomState.DISCUSSING) {
-        const alivePlayers = (game.players as Array<GamePlayerRecord>).filter((player) => player.alive);
-        await tx.playerTurn.createMany({
-          data: alivePlayers.map((player, index) => ({
-            roundId: round.id,
-            playerId: player.playerId,
-            orderIndex: index,
-          })),
-          skipDuplicates: true,
-        });
-      }
-
-      await tx.game.update({
-        where: { id: gameId },
-        data: { state: nextState, roundNumber: nextRound },
-      });
-      await tx.room.update({
-        where: { id: game.roomId },
-        data: { state: nextState },
-      });
+    await this.transitionGameAndRoom(tx, {
+      gameId: game.id,
+      roomId: game.roomId,
+      from: RoomState.VOTE_RESULT,
+      to: RoomState.ROUND_END,
     });
   }
 
-  private async finishByCurrentRoles(
+  private async advanceAfterRoundEndInTransaction(
+    tx: Prisma.TransactionClient,
+    game: {
+      id: string;
+      roomId: string;
+      state: string;
+      roundNumber: number;
+      room: { settings: unknown };
+      rounds: Array<{ roundNumber: number; voteSummary: Prisma.JsonValue | null }>;
+      players: Array<GamePlayerRecord>;
+    },
+  ): Promise<void> {
+    this.requireGameState(game, [RoomState.ROUND_END]);
+
+    const settings = game.room.settings as unknown as GameSettings;
+    const currentRound = game.rounds.find((round) => round.roundNumber === game.roundNumber);
+    const voteSummary = currentRound?.voteSummary as VoteSummaryRecord | null | undefined;
+    const nextRound = game.roundNumber + 1;
+    const nextState = voteSummary?.isTie && settings.tiePolicy === TiePolicy.REVOTE
+      ? RoomState.VOTING
+      : RoomState.DISCUSSING;
+
+    this.transitions.assertTransition(RoomState.ROUND_END, nextState);
+    const round = await tx.gameRound.create({
+      data: { gameId: game.id, roundNumber: nextRound },
+    });
+
+    if (nextState === RoomState.DISCUSSING) {
+      const alivePlayers = game.players.filter((player) => player.alive);
+      await tx.playerTurn.createMany({
+        data: alivePlayers.map((player, index) => ({
+          roundId: round.id,
+          playerId: player.playerId,
+          orderIndex: index,
+        })),
+        skipDuplicates: true,
+      });
+    }
+
+    await tx.game.update({
+      where: { id: game.id },
+      data: { state: nextState, roundNumber: nextRound },
+    });
+    await tx.room.update({
+      where: { id: game.roomId },
+      data: { state: nextState },
+    });
+  }
+
+  private async finishByCurrentRolesInTransaction(
+    tx: Prisma.TransactionClient,
     gameId: string,
     roomId: string,
     from: RoomState = RoomState.VOTE_RESULT,
   ): Promise<void> {
-    const players = (await this.prisma.gamePlayer.findMany({
+    const players = (await tx.gamePlayer.findMany({
       where: { gameId },
     })) as Array<GamePlayerRecord>;
     const winner =
-      this.win.evaluate(players.map((player) => ({ role: player.role, alive: player.alive }))) ??
+      this.win.evaluate(players.map((player) => ({ role: player.role as Role, alive: player.alive }))) ??
       Winner.CIVILIANS;
 
-    await this.finishGame(gameId, roomId, from, winner);
+    await this.finishGameInTransaction(tx, gameId, roomId, from, winner);
   }
 
-  private async finishGame(
+  private async finishGameInTransaction(
+    tx: Prisma.TransactionClient,
     gameId: string,
     roomId: string,
     from: RoomState,
     winner: Winner,
   ): Promise<void> {
-    await this.prisma.$transaction(async (tx) => {
-      this.transitions.assertTransition(from, RoomState.GAME_OVER);
-      await tx.game.update({
-        where: { id: gameId },
-        data: { state: RoomState.GAME_OVER, winner, endedAt: new Date() },
-      });
-      await tx.room.update({
-        where: { id: roomId },
-        data: { status: RoomStatus.FINISHED, state: RoomState.GAME_OVER },
-      });
+    this.transitions.assertTransition(from, RoomState.GAME_OVER);
+    await tx.game.update({
+      where: { id: gameId },
+      data: { state: RoomState.GAME_OVER, winner, endedAt: new Date() },
+    });
+    await tx.room.update({
+      where: { id: roomId },
+      data: { status: RoomStatus.FINISHED, state: RoomState.GAME_OVER },
     });
   }
 
   private async createTurns(
     gameId: string,
     roundNumber: number,
-    client: Prisma.TransactionClient | PrismaService = this.prisma,
+    client: PrismaClientLike = this.prisma,
   ): Promise<void> {
     const game = await client.game.findUniqueOrThrow({
       where: { id: gameId },
@@ -717,10 +729,13 @@ export class GamesService {
     input: { gameId: string; roomId: string; from: RoomState; to: RoomState },
   ): Promise<void> {
     this.transitions.assertTransition(input.from, input.to);
-    await tx.game.update({
-      where: { id: input.gameId },
+    const updated = await tx.game.updateMany({
+      where: { id: input.gameId, state: input.from },
       data: { state: input.to },
     });
+    if (updated.count !== 1) {
+      throw new AppError(AppErrorCode.INVALID_ROOM_STATE, 'Trạng thái game đã thay đổi.');
+    }
     await tx.room.update({
       where: { id: input.roomId },
       data: { state: input.to },
@@ -742,6 +757,16 @@ export class GamesService {
     }
   }
 
+  private requireRoomHost(
+    room: { hostPlayerId: string | null; players: Array<RoomPlayerRecord> },
+    guestSessionId: string,
+  ): void {
+    const player = room.players.find((item) => item.guestSessionId === guestSessionId);
+    if (!player || room.hostPlayerId !== player.id) {
+      throw new AppError(AppErrorCode.NOT_ROOM_HOST, 'Chỉ host được thực hiện thao tác này.');
+    }
+  }
+
   private isUniqueConstraintError(error: unknown): boolean {
     return (
       typeof error === 'object' &&
@@ -751,8 +776,12 @@ export class GamesService {
     );
   }
 
-  private async findGamePlayer(gameId: string, guestSessionId: string) {
-    const roomPlayer = await this.prisma.roomPlayer.findFirst({
+  private async findGamePlayer(
+    gameId: string,
+    guestSessionId: string,
+    client: PrismaClientLike = this.prisma,
+  ) {
+    const roomPlayer = await client.roomPlayer.findFirst({
       where: {
         guestSessionId,
         gamePlayers: { some: { gameId } },
@@ -777,8 +806,9 @@ export class GamesService {
     roomId: string,
     wordPackId?: string,
     language = 'vi',
+    client: PrismaClientLike = this.prisma,
   ): Promise<WordPairRecord> {
-    const usedGames = await this.prisma.game.findMany({
+    const usedGames = await client.game.findMany({
       where: {
         roomId,
         wordPairId: { not: null },
@@ -795,7 +825,7 @@ export class GamesService {
       },
     };
 
-    const availablePairs = (await this.prisma.wordPair.findMany({
+    const availablePairs = (await client.wordPair.findMany({
       where: {
         ...where,
         ...(usedWordPairIds.length ? { id: { notIn: usedWordPairIds } } : {}),
@@ -803,7 +833,7 @@ export class GamesService {
     })) as WordPairRecord[];
     const pairs = availablePairs.length
       ? availablePairs
-      : ((await this.prisma.wordPair.findMany({ where })) as WordPairRecord[]);
+      : ((await client.wordPair.findMany({ where })) as WordPairRecord[]);
 
     if (!pairs.length) {
       throw new AppError(
@@ -813,5 +843,17 @@ export class GamesService {
     }
 
     return pairs[Math.floor(Math.random() * pairs.length)];
+  }
+
+  private normalizeRoomCode(roomCode: string): string {
+    return roomCode.trim().toUpperCase();
+  }
+
+  private roomLockKey(roomCode: string): string {
+    return `room:${roomCode}`;
+  }
+
+  private gameLockKey(gameId: string): string {
+    return `game:${gameId}`;
   }
 }

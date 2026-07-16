@@ -1,5 +1,6 @@
 import { Body, Controller, Get, Param, Post, UseGuards } from '@nestjs/common';
 import { ApiBearerAuth, ApiTags } from '@nestjs/swagger';
+import { ThrottlerGuard } from '@nestjs/throttler';
 import { CurrentSession, CurrentSession as Session } from '@/common/current-session.decorator';
 import { JwtAuthGuard } from '@/modules/auth/jwt-auth.guard';
 import { GamesService } from './games.service';
@@ -8,7 +9,7 @@ import { MrWhiteGuessDto } from './dto/mr-white-guess.dto';
 
 @ApiTags('games')
 @ApiBearerAuth()
-@UseGuards(JwtAuthGuard)
+@UseGuards(ThrottlerGuard, JwtAuthGuard)
 @Controller('games')
 export class GamesController {
   constructor(private readonly games: GamesService) {}
