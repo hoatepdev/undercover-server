@@ -1,20 +1,21 @@
 import { HttpException, UsePipes, ValidationPipe } from '@nestjs/common';
-import { ConfigService } from '@nestjs/config';
-import { JwtService } from '@nestjs/jwt';
 import {
   ConnectedSocket,
   MessageBody,
   OnGatewayConnection,
   OnGatewayDisconnect,
+  OnGatewayInit,
   SubscribeMessage,
   WebSocketGateway,
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
+import { AppErrorCode } from '@/common/enums';
+import { AuthService } from '@/modules/auth/auth.service';
 import { GamesService } from '@/modules/games/games.service';
 import { RoomsService } from '@/modules/rooms/rooms.service';
-import type { CreateRoomDto } from '@/modules/rooms/dto/create-room.dto';
-import type { JoinRoomDto } from '@/modules/rooms/dto/join-room.dto';
+import { CreateRoomDto } from '@/modules/rooms/dto/create-room.dto';
+import { JoinRoomDto } from '@/modules/rooms/dto/join-room.dto';
 import { RoomLeaveDto } from './dto/room-leave.dto';
 import { RoomKickPlayerDto } from './dto/room-kick-player.dto';
 import { RoomTransferHostDto } from './dto/room-transfer-host.dto';
@@ -34,10 +35,12 @@ interface AuthedSocket extends Socket {
 }
 
 interface RoomSocket {
+  id?: string;
   data: {
     guestSessionId?: string;
   };
   emit: (eventName: string, payload: unknown) => void;
+  leave: (room: string) => void | Promise<void>;
 }
 
 interface GameSnapshot {
@@ -55,37 +58,40 @@ interface GameSnapshot {
   },
 })
 @UsePipes(new ValidationPipe({ whitelist: true, transform: true }))
-export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect {
+export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGatewayDisconnect {
   @WebSocketServer() server!: Server;
   private readonly socketsByGuestSession = new Map<string, Set<string>>();
 
   constructor(
-    private readonly jwt: JwtService,
-    private readonly config: ConfigService,
+    private readonly auth: AuthService,
     private readonly rooms: RoomsService,
     private readonly games: GamesService,
   ) {}
 
-  async handleConnection(client: AuthedSocket): Promise<void> {
-    try {
-      const token = client.handshake.auth?.token as string | undefined;
-      if (!token) {
-        throw new Error('missing token');
+  afterInit(server: Server): void {
+    server.use(async (client: AuthedSocket, next) => {
+      try {
+        const token = client.handshake.auth?.token as string | undefined;
+        if (!token) {
+          throw new Error('missing token');
+        }
+
+        const verified = await this.auth.verifyAccessToken(token);
+        client.data.guestSessionId = verified.guestSessionId;
+        next();
+      } catch {
+        next(new Error('SESSION_EXPIRED'));
       }
+    });
+  }
 
-      const payload = await this.jwt.verifyAsync<{ sub: string }>(token, {
-        secret: this.config.getOrThrow<string>('JWT_ACCESS_SECRET'),
-      });
-
-      client.data.guestSessionId = payload.sub;
-      await this.trackSocketPresence(payload.sub, client.id);
-    } catch {
-      client.emit('room:error', {
-        code: 'SESSION_EXPIRED',
-        message: 'Phiên đăng nhập hết hạn.',
-      });
+  async handleConnection(client: AuthedSocket): Promise<void> {
+    if (!client.data.guestSessionId) {
       client.disconnect();
+      return;
     }
+
+    await this.trackSocketPresence(client.data.guestSessionId, client.id);
   }
 
   async handleDisconnect(client: AuthedSocket): Promise<void> {
@@ -123,11 +129,14 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     @MessageBody() dto: RoomLeaveDto,
   ) {
     await this.runAction(client, 'room:leave', 'Không thể rời phòng.', async () => {
-      const result = await this.rooms.leaveRoom(dto.roomCode, this.requireSession(client));
-      await client.leave(dto.roomCode);
-      client.emit('room:player-left', { roomCode: dto.roomCode });
+      const guestSessionId = this.requireSession(client);
+      const result = await this.rooms.leaveRoom(dto.roomCode, guestSessionId);
+      await this.removeGuestSessionSocketsFromRoom(dto.roomCode, guestSessionId, {
+        eventName: 'room:player-left',
+        payload: { roomCode: dto.roomCode },
+      });
 
-      if (result.snapshot) {
+      if (result.hasRemainingPlayers) {
         await this.broadcastRoomSnapshot(dto.roomCode, 'room:player-left');
         await this.broadcastRoomSnapshot(dto.roomCode, 'room:updated');
       }
@@ -144,11 +153,16 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
       'room:kick-player',
       'Không thể mời người chơi ra khỏi phòng.',
       async () => {
-        await this.rooms.kickPlayer(
+        const result = await this.rooms.kickPlayer(
           dto.roomCode,
           dto.targetPlayerId,
           this.requireSession(client),
         );
+        await this.removeGuestSessionSocketsFromRoom(dto.roomCode, result.kickedGuestSessionId, {
+          eventName: 'room:player-left',
+          payload: { roomCode: dto.roomCode, kicked: true },
+          errorMessage: 'Bạn đã bị mời ra khỏi phòng.',
+        });
         await this.broadcastRoomSnapshot(dto.roomCode, 'room:updated');
       },
     );
@@ -174,21 +188,23 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     @ConnectedSocket() client: AuthedSocket,
     @MessageBody() dto: GameSyncDto,
   ) {
-    const guestSessionId = this.requireSession(client);
+    await this.runAction(client, 'game:sync', 'Không thể đồng bộ trận.', async () => {
+      const guestSessionId = this.requireSession(client);
 
-    if (dto.roomCode) {
-      await client.join(dto.roomCode);
-      client.emit(
-        'game:sync-result',
-        await this.rooms.getRoomSnapshot(dto.roomCode, guestSessionId),
-      );
-    }
+      if (dto.roomCode) {
+        await client.join(dto.roomCode);
+        client.emit(
+          'game:sync-result',
+          await this.rooms.getRoomSnapshot(dto.roomCode, guestSessionId),
+        );
+      }
 
-    if (dto.gameId) {
-      const snapshot = await this.games.getPublicGameSnapshot(dto.gameId, guestSessionId);
-      await client.join(snapshot.roomCode);
-      client.emit('game:sync-result', snapshot);
-    }
+      if (dto.gameId) {
+        const snapshot = await this.games.getPublicGameSnapshot(dto.gameId, guestSessionId);
+        await client.join(snapshot.roomCode);
+        client.emit('game:sync-result', snapshot);
+      }
+    });
   }
 
   @SubscribeMessage('room:sync')
@@ -420,37 +436,47 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
   }
 
   private async broadcastRoomSnapshot(roomCode: string, eventName: string): Promise<void> {
-    const sockets = (await this.server.in(roomCode).fetchSockets()) as Array<RoomSocket>;
+    const sockets = await this.getRoomSockets(roomCode);
 
     await Promise.all(
       sockets.map(async (socket) => {
         if (!socket.data.guestSessionId) {
           return;
         }
-        socket.emit(
-          eventName,
-          await this.rooms.getRoomSnapshot(roomCode, socket.data.guestSessionId),
-        );
+
+        try {
+          socket.emit(
+            eventName,
+            await this.rooms.getRoomSnapshot(roomCode, socket.data.guestSessionId),
+          );
+        } catch {
+          await this.removeSocketFromRoom(socket, roomCode);
+        }
       }),
     );
   }
 
   private async emitPrivateRolesToRoom(roomCode: string, gameId: string): Promise<void> {
-    const sockets = (await this.server.in(roomCode).fetchSockets()) as Array<RoomSocket>;
+    const sockets = await this.getRoomSockets(roomCode);
 
     await Promise.all(
       sockets.map(async (socket) => {
         if (!socket.data.guestSessionId) {
           return;
         }
-        const snapshot = await this.games.getPublicGameSnapshot(gameId, socket.data.guestSessionId);
-        socket.emit('game:private-role', snapshot.privateRole);
+
+        try {
+          const snapshot = await this.games.getPublicGameSnapshot(gameId, socket.data.guestSessionId);
+          socket.emit('game:private-role', snapshot.privateRole);
+        } catch {
+          await this.removeSocketFromRoom(socket, roomCode);
+        }
       }),
     );
   }
 
   private async broadcastGameSnapshot(eventName: string, snapshot: GameSnapshot): Promise<void> {
-    const sockets = (await this.server.in(snapshot.roomCode).fetchSockets()) as Array<RoomSocket>;
+    const sockets = await this.getRoomSockets(snapshot.roomCode);
 
     await Promise.all(
       sockets.map(async (socket) => {
@@ -458,11 +484,15 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
           return;
         }
 
-        const personalizedSnapshot = await this.games.getPublicGameSnapshot(
-          snapshot.id,
-          socket.data.guestSessionId,
-        );
-        socket.emit(eventName, this.sanitizeGameSnapshot(personalizedSnapshot));
+        try {
+          const personalizedSnapshot = await this.games.getPublicGameSnapshot(
+            snapshot.id,
+            socket.data.guestSessionId,
+          );
+          socket.emit(eventName, this.sanitizeGameSnapshot(personalizedSnapshot));
+        } catch {
+          await this.removeSocketFromRoom(socket, snapshot.roomCode);
+        }
       }),
     );
   }
@@ -473,6 +503,38 @@ export class RealtimeGateway implements OnGatewayConnection, OnGatewayDisconnect
     privateRole: null;
   } {
     return { ...snapshot, privateRole: null };
+  }
+
+  private async getRoomSockets(roomCode: string): Promise<RoomSocket[]> {
+    return (await this.server.in(roomCode).fetchSockets()) as Array<RoomSocket>;
+  }
+
+  private async removeGuestSessionSocketsFromRoom(
+    roomCode: string,
+    guestSessionId: string,
+    notification?: { eventName: string; payload: unknown; errorMessage?: string },
+  ): Promise<void> {
+    const sockets = await this.getRoomSockets(roomCode);
+    await Promise.all(
+      sockets
+        .filter((socket) => socket.data.guestSessionId === guestSessionId)
+        .map(async (socket) => {
+          if (notification) {
+            socket.emit(notification.eventName, notification.payload);
+            if (notification.errorMessage) {
+              socket.emit('room:error', {
+                code: AppErrorCode.PLAYER_NOT_FOUND,
+                message: notification.errorMessage,
+              });
+            }
+          }
+          await this.removeSocketFromRoom(socket, roomCode);
+        }),
+    );
+  }
+
+  private async removeSocketFromRoom(socket: RoomSocket, roomCode: string): Promise<void> {
+    await socket.leave(roomCode);
   }
 
   private requireSession(client: AuthedSocket): string {
