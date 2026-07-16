@@ -12,4 +12,4 @@ COPY --from=build /app/dist ./dist
 COPY --from=build /app/prisma ./prisma
 COPY package*.json ./
 EXPOSE 9011
-CMD ["node", "dist/main.js"]
+CMD ["node", "dist/src/main.js"]
