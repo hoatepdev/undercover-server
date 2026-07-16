@@ -1,6 +1,7 @@
 import { Injectable, Logger } from '@nestjs/common';
 import { CronExpression } from '@nestjs/schedule';
 import { Cron } from '@nestjs/schedule';
+import { RoomState, RoomStatus } from '@/common/enums';
 import { PrismaService } from '@/prisma/prisma.service';
 
 @Injectable()
@@ -16,7 +17,8 @@ export class CleanupService {
     try {
       const now = new Date();
 
-      // Find expired rooms
+      // Find expired rooms. Do not hard-delete active rooms/games: a room TTL is not a
+      // gameplay deadline, and room deletes cascade into all game data.
       const expiredRooms = await this.prisma.room.findMany({
         where: {
           expiresAt: {
@@ -25,23 +27,40 @@ export class CleanupService {
         },
         select: {
           id: true,
-          code: true,
+          status: true,
+          state: true,
+          players: { select: { connected: true } },
+          games: { select: { state: true } },
         },
       });
 
-      if (expiredRooms.length === 0) {
-        this.logger.log('No expired rooms found.');
+      const deletableRoomIds = expiredRooms
+        .filter((room) => {
+          const terminalRoom =
+            [RoomStatus.CANCELLED, RoomStatus.FINISHED].includes(room.status as RoomStatus) ||
+            [RoomState.CANCELLED, RoomState.GAME_OVER].includes(room.state as RoomState);
+          const hasConnectedPlayers = room.players.some((player) => player.connected);
+          const hasActiveGame = room.games.some(
+            (game) => ![RoomState.CANCELLED, RoomState.GAME_OVER].includes(game.state as RoomState),
+          );
+
+          return terminalRoom && !hasConnectedPlayers && !hasActiveGame;
+        })
+        .map((room) => room.id);
+
+      if (deletableRoomIds.length === 0) {
+        this.logger.log('No safely deletable expired rooms found.');
         return;
       }
 
-      this.logger.log(`Found ${expiredRooms.length} expired rooms. Cleaning up...`);
+      this.logger.log(`Found ${deletableRoomIds.length} safely deletable expired rooms. Cleaning up...`);
 
-      // Delete expired rooms and their associated data
+      // Delete expired terminal rooms and their associated data.
       // Cascading deletes will handle: RoomPlayers, Games, etc.
       const deletedRooms = await this.prisma.room.deleteMany({
         where: {
           id: {
-            in: expiredRooms.map((room) => room.id),
+            in: deletableRoomIds,
           },
         },
       });
