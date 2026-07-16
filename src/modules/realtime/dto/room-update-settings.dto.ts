@@ -1,17 +1,13 @@
-import { IsString, IsNotEmpty, IsObject, validate } from 'class-validator';
-import { Transform } from 'class-transformer';
+import { Type } from 'class-transformer';
+import { IsNotEmpty, IsString, ValidateNested } from 'class-validator';
+import { UpdateRoomSettingsDto } from '@/modules/rooms/dto/update-room-settings.dto';
 
 export class RoomUpdateSettingsDto {
   @IsString()
   @IsNotEmpty()
   roomCode!: string;
 
-  @IsObject()
-  @Transform(({ value }) => {
-    if (typeof value !== 'object' || value === null) {
-      return undefined;
-    }
-    return value;
-  })
-  settings!: Record<string, unknown>;
+  @ValidateNested()
+  @Type(() => UpdateRoomSettingsDto)
+  settings!: UpdateRoomSettingsDto;
 }

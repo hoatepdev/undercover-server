@@ -1,9 +1,10 @@
-import { IsString, IsNotEmpty, IsUUID, MinLength, MaxLength } from 'class-validator';
+import { IsString, IsNotEmpty, MinLength, MaxLength } from 'class-validator';
+import { IsPrismaId } from '@/common/validators/is-prisma-id.decorator';
 
 export class GameMrWhiteGuessDto {
   @IsString()
   @IsNotEmpty()
-  @IsUUID('4')
+  @IsPrismaId()
   gameId!: string;
 
   @IsString()

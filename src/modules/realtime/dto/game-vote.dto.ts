@@ -1,13 +1,14 @@
-import { IsString, IsNotEmpty, IsUUID } from 'class-validator';
+import { IsString, IsNotEmpty } from 'class-validator';
+import { IsPrismaId } from '@/common/validators/is-prisma-id.decorator';
 
 export class GameVoteDto {
   @IsString()
   @IsNotEmpty()
-  @IsUUID('4')
+  @IsPrismaId()
   gameId!: string;
 
   @IsString()
   @IsNotEmpty()
-  @IsUUID('4')
+  @IsPrismaId()
   targetPlayerId!: string;
 }
