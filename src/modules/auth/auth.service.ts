@@ -1,4 +1,4 @@
-import { Injectable } from '@nestjs/common';
+import { Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
@@ -7,6 +7,10 @@ import { PrismaService } from '@/prisma/prisma.service';
 export interface TokenPair {
   accessToken: string;
   refreshToken: string;
+  guestSessionId: string;
+}
+
+export interface VerifiedAccessToken {
   guestSessionId: string;
 }
 
@@ -19,45 +23,102 @@ export class AuthService {
   ) {}
 
   async createGuest(displayName?: string): Promise<TokenPair> {
+    const tokenId = randomUUID();
     const guestSession = await this.prisma.guestSession.create({
-      data: { displayName: displayName ?? 'Khách', sessionKey: randomUUID() },
+      data: {
+        displayName: displayName ?? 'Khách',
+        sessionKey: randomUUID(),
+        refreshTokens: { create: { tokenId } },
+      },
     });
-    return this.issueTokens(guestSession.id);
+    return this.signTokens(guestSession.id, tokenId);
+  }
+
+  async verifyAccessToken(token: string): Promise<VerifiedAccessToken> {
+    try {
+      const payload = await this.jwt.verifyAsync<{ sub?: string; typ?: string }>(token, {
+        secret: this.config.getOrThrow<string>('JWT_ACCESS_SECRET'),
+      });
+
+      if (!payload.sub || payload.typ !== 'access') {
+        throw new UnauthorizedException('Invalid token type. Expected access token.');
+      }
+
+      const session = await this.prisma.guestSession.findUnique({
+        where: { id: payload.sub },
+        select: { id: true },
+      });
+
+      if (!session) {
+        throw new UnauthorizedException('Session not found. Please login again.');
+      }
+
+      return { guestSessionId: payload.sub };
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
+      if (error instanceof Error && error.name === 'TokenExpiredError') {
+        throw new UnauthorizedException('Access token expired. Please refresh your token.');
+      }
+      if (error instanceof Error && error.name === 'JsonWebTokenError') {
+        throw new UnauthorizedException('Invalid token.');
+      }
+      throw new UnauthorizedException('Authentication failed.');
+    }
   }
 
   async refresh(refreshToken: string): Promise<TokenPair> {
-    const payload = await this.jwt.verifyAsync<{ sub: string; typ: string; jti: string }>(refreshToken, {
-      secret: this.config.getOrThrow<string>('JWT_REFRESH_SECRET'),
-    });
+    try {
+      const payload = await this.jwt.verifyAsync<{ sub: string; typ: string; jti: string }>(refreshToken, {
+        secret: this.config.getOrThrow<string>('JWT_REFRESH_SECRET'),
+      });
 
-    // Verify token type and DB record
-    if (payload.typ !== 'refresh') {
-      throw new Error('Invalid token type');
+      if (payload.typ !== 'refresh') {
+        throw new UnauthorizedException('Invalid token type');
+      }
+
+      const nextTokenId = randomUUID();
+      const tokens = await this.signTokens(payload.sub, nextTokenId);
+
+      await this.prisma.withAdvisoryTransactionLock(`refresh:${payload.jti}`, async (tx) => {
+        const session = await tx.guestSession.findUnique({
+          where: { id: payload.sub },
+          select: { id: true },
+        });
+        if (!session) {
+          throw new UnauthorizedException('Session not found');
+        }
+
+        const updated = await tx.refreshToken.updateMany({
+          where: {
+            tokenId: payload.jti,
+            guestSessionId: payload.sub,
+            revokedAt: null,
+          },
+          data: { revokedAt: new Date() },
+        });
+
+        if (updated.count !== 1) {
+          throw new UnauthorizedException('Invalid or revoked refresh token');
+        }
+
+        await tx.refreshToken.create({ data: { guestSessionId: payload.sub, tokenId: nextTokenId } });
+      });
+
+      return tokens;
+    } catch (error) {
+      if (error instanceof UnauthorizedException) {
+        throw error;
+      }
+      if (error instanceof Error && error.name === 'TokenExpiredError') {
+        throw new UnauthorizedException('Refresh token expired. Please login again.');
+      }
+      if (error instanceof Error && error.name === 'JsonWebTokenError') {
+        throw new UnauthorizedException('Invalid refresh token.');
+      }
+      throw new UnauthorizedException('Refresh failed.');
     }
-
-    // Verify session exists
-    const session = await this.prisma.guestSession.findUnique({
-      where: { id: payload.sub },
-    });
-    if (!session) {
-      throw new Error('Session not found');
-    }
-
-    // Verify token exists and is not revoked
-    const tokenRecord = await this.prisma.refreshToken.findUnique({
-      where: { tokenId: payload.jti },
-    });
-    if (!tokenRecord || tokenRecord.revokedAt !== null || tokenRecord.guestSessionId !== payload.sub) {
-      throw new Error('Invalid or revoked refresh token');
-    }
-
-    // Revoke old token and issue new tokens
-    await this.prisma.refreshToken.update({
-      where: { tokenId: payload.jti },
-      data: { revokedAt: new Date() },
-    });
-
-    return this.issueTokens(payload.sub);
   }
 
   async logout(guestSessionId: string): Promise<void> {
@@ -68,8 +129,7 @@ export class AuthService {
     });
   }
 
-  private async issueTokens(guestSessionId: string): Promise<TokenPair> {
-    const tokenId = randomUUID();
+  private async signTokens(guestSessionId: string, tokenId: string): Promise<TokenPair> {
     const accessToken = await this.jwt.signAsync(
       { sub: guestSessionId, typ: 'access' },
       {
@@ -84,7 +144,6 @@ export class AuthService {
         expiresIn: this.config.get<string>('JWT_REFRESH_EXPIRES_IN', '30d'),
       },
     );
-    await this.prisma.refreshToken.create({ data: { guestSessionId, tokenId } });
     return { accessToken, refreshToken, guestSessionId };
   }
 }

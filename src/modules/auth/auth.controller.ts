@@ -31,8 +31,11 @@ export class AuthController {
   @ApiBearerAuth()
   @UseGuards(JwtAuthGuard)
   @Post('logout')
-  async logout(@Req() request: Request, @Res({ passthrough: true }) response: Response) {
-    const guestSessionId = request.user?.guestSessionId as string | undefined;
+  async logout(
+    @Req() request: Request & { user?: { guestSessionId: string } },
+    @Res({ passthrough: true }) response: Response,
+  ) {
+    const guestSessionId = request.user?.guestSessionId;
     if (!guestSessionId) throw new UnauthorizedException('Missing session.');
     await this.authService.logout(guestSessionId);
 
