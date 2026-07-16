@@ -1,6 +1,6 @@
 import 'reflect-metadata';
 import * as cookieParser from 'cookie-parser';
-import * as helmet from 'helmet';
+import helmet from 'helmet';
 import { NestFactory } from '@nestjs/core';
 import { ValidationPipe } from '@nestjs/common';
 import { DocumentBuilder, SwaggerModule } from '@nestjs/swagger';
