@@ -1,7 +1,9 @@
-import { Injectable, UnauthorizedException } from '@nestjs/common';
+import { HttpStatus, Injectable, UnauthorizedException } from '@nestjs/common';
 import { JwtService } from '@nestjs/jwt';
 import { ConfigService } from '@nestjs/config';
 import { randomUUID } from 'node:crypto';
+import { AppError } from '@/common/app-error';
+import { AppErrorCode } from '@/common/enums';
 import { PrismaService } from '@/prisma/prisma.service';
 
 export interface TokenPair {
@@ -65,6 +67,21 @@ export class AuthService {
         throw new UnauthorizedException('Invalid token.');
       }
       throw new UnauthorizedException('Authentication failed.');
+    }
+  }
+
+  async assertSessionActive(guestSessionId: string): Promise<void> {
+    const session = await this.prisma.guestSession.findUnique({
+      where: { id: guestSessionId },
+      select: { id: true },
+    });
+
+    if (!session) {
+      throw new AppError(
+        AppErrorCode.SESSION_EXPIRED,
+        'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
+        HttpStatus.UNAUTHORIZED,
+      );
     }
   }
 

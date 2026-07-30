@@ -1,4 +1,4 @@
-import { HttpException, UsePipes, ValidationPipe } from '@nestjs/common';
+import { HttpException, HttpStatus, UsePipes, ValidationPipe } from '@nestjs/common';
 import {
   ConnectedSocket,
   MessageBody,
@@ -10,6 +10,7 @@ import {
   WebSocketServer,
 } from '@nestjs/websockets';
 import { Server, Socket } from 'socket.io';
+import { AppError } from '@/common/app-error';
 import { AppErrorCode } from '@/common/enums';
 import { AuthService } from '@/modules/auth/auth.service';
 import { GamesService } from '@/modules/games/games.service';
@@ -27,6 +28,7 @@ import { GameStartDto } from './dto/game-start.dto';
 import { GameIdDto } from './dto/game-id.dto';
 import { GameVoteDto } from './dto/game-vote.dto';
 import { GameMrWhiteGuessDto } from './dto/game-mr-white-guess.dto';
+import { RealtimeRateLimitService } from './realtime-rate-limit.service';
 
 interface AuthedSocket extends Socket {
   data: {
@@ -66,6 +68,7 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGa
     private readonly auth: AuthService,
     private readonly rooms: RoomsService,
     private readonly games: GamesService,
+    private readonly rateLimit: RealtimeRateLimitService,
   ) {}
 
   afterInit(server: Server): void {
@@ -361,6 +364,9 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGa
     handler: () => Promise<void>,
   ): Promise<void> {
     try {
+      const guestSessionId = this.requireSession(client);
+      await this.auth.assertSessionActive(guestSessionId);
+      this.rateLimit.assertAllowed(guestSessionId, action);
       await handler();
     } catch (error) {
       const payload = {
@@ -370,6 +376,10 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGa
       };
       client.emit('action:error', payload);
       client.emit('room:error', payload);
+
+      if (payload.code === AppErrorCode.SESSION_EXPIRED) {
+        client.disconnect();
+      }
     }
   }
 
@@ -539,7 +549,11 @@ export class RealtimeGateway implements OnGatewayInit, OnGatewayConnection, OnGa
 
   private requireSession(client: AuthedSocket): string {
     if (!client.data.guestSessionId) {
-      throw new Error('Socket is not authenticated.');
+      throw new AppError(
+        AppErrorCode.SESSION_EXPIRED,
+        'Phiên đăng nhập đã hết hạn. Vui lòng đăng nhập lại.',
+        HttpStatus.UNAUTHORIZED,
+      );
     }
 
     return client.data.guestSessionId;
