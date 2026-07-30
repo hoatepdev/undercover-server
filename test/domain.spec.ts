@@ -158,7 +158,11 @@ describe('RoomsService leaveRoom', () => {
         findUnique: jest.fn().mockResolvedValue({ ...baseRoom, players: [hostPlayer, guestPlayer] }),
       },
       roomPlayer: { delete: jest.fn().mockResolvedValue(guestPlayer) },
+      withAdvisoryTransactionLock: jest.fn(),
     };
+    prisma.withAdvisoryTransactionLock.mockImplementation(
+      async (_key: string, handler: (client: typeof prisma) => Promise<unknown>) => handler(prisma),
+    );
     const service = new RoomsService(prisma as never);
     const getRoomSnapshot = jest.spyOn(service, 'getRoomSnapshot');
 
@@ -179,7 +183,11 @@ describe('RoomsService leaveRoom', () => {
         update: jest.fn().mockResolvedValue({}),
       },
       roomPlayer: { delete: jest.fn().mockResolvedValue(hostPlayer) },
+      withAdvisoryTransactionLock: jest.fn(),
     };
+    prisma.withAdvisoryTransactionLock.mockImplementation(
+      async (_key: string, handler: (client: typeof prisma) => Promise<unknown>) => handler(prisma),
+    );
     const service = new RoomsService(prisma as never);
 
     await expect(service.leaveRoom('ROOM1', 'session-host')).resolves.toEqual({

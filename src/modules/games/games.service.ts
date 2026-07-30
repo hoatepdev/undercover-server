@@ -390,33 +390,38 @@ export class GamesService {
       where: { id: gameId },
       include: { room: true },
     });
+    const roomCode = this.normalizeRoomCode(game.room.code);
 
-    if (game.state !== RoomState.GAME_OVER) {
-      throw new AppError(AppErrorCode.INVALID_ROOM_STATE, 'Chỉ có thể chơi lại sau khi trận kết thúc.');
-    }
+    await this.prisma.withAdvisoryTransactionLock(this.roomLockKey(roomCode), async (tx) => {
+      const lockedGame = await tx.game.findUniqueOrThrow({
+        where: { id: gameId },
+        include: { room: true },
+      });
 
-    const room = await this.roomsService.requireHostRoom(game.room.code, guestSessionId);
+      if (lockedGame.state !== RoomState.GAME_OVER) {
+        throw new AppError(AppErrorCode.INVALID_ROOM_STATE, 'Chỉ có thể chơi lại sau khi trận kết thúc.');
+      }
 
-    await this.prisma.$transaction([
-      this.prisma.room.update({
+      const room = await this.roomsService.requireHostRoom(lockedGame.room.code, guestSessionId, tx);
+
+      await tx.room.update({
         where: { id: room.id },
         data: { status: RoomStatus.WAITING, state: RoomState.CONFIGURING },
-      }),
-      this.prisma.roomPlayer.updateMany({
+      });
+      await tx.roomPlayer.updateMany({
         where: { roomId: room.id },
         data: { isReady: false },
-      }),
-      ...(room.hostPlayerId
-        ? [
-            this.prisma.roomPlayer.update({
-              where: { id: room.hostPlayerId },
-              data: { isReady: true },
-            }),
-          ]
-        : []),
-    ]);
+      });
 
-    return this.roomsService.getRoomSnapshot(game.room.code, guestSessionId);
+      if (room.hostPlayerId) {
+        await tx.roomPlayer.update({
+          where: { id: room.hostPlayerId },
+          data: { isReady: true },
+        });
+      }
+    });
+
+    return this.roomsService.getRoomSnapshot(roomCode, guestSessionId);
   }
 
   async getPublicGameSnapshot(gameId: string, guestSessionId: string) {
