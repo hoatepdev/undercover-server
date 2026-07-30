@@ -1,6 +1,16 @@
-import { IsString, Length, MaxLength } from 'class-validator';
+import { Transform } from 'class-transformer';
+import { IsNotEmpty, IsString, MaxLength } from 'class-validator';
+import { IsRoomCode, NormalizeRoomCode } from '@/common/validators/is-room-code.decorator';
 
 export class JoinRoomDto {
-  @IsString() @Length(6, 6) code!: string;
-  @IsString() @MaxLength(40) playerName!: string;
+  @NormalizeRoomCode()
+  @IsString()
+  @IsRoomCode()
+  code!: string;
+
+  @Transform(({ value }) => (typeof value === 'string' ? value.trim() : value))
+  @IsString()
+  @IsNotEmpty()
+  @MaxLength(40)
+  playerName!: string;
 }

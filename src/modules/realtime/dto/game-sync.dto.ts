@@ -1,13 +1,13 @@
 import {
   IsOptional,
   IsString,
-  Matches,
   Validate,
   ValidationArguments,
   ValidatorConstraint,
   ValidatorConstraintInterface,
 } from 'class-validator';
 import { IsPrismaId } from '@/common/validators/is-prisma-id.decorator';
+import { IsRoomCode, NormalizeRoomCode } from '@/common/validators/is-room-code.decorator';
 
 @ValidatorConstraint({ name: 'hasGameSyncTarget', async: false })
 class HasGameSyncTarget implements ValidatorConstraintInterface {
@@ -23,8 +23,9 @@ class HasGameSyncTarget implements ValidatorConstraintInterface {
 
 export class GameSyncDto {
   @IsOptional()
+  @NormalizeRoomCode()
   @IsString()
-  @Matches(/^[A-Z0-9]{6}$/)
+  @IsRoomCode()
   roomCode?: string;
 
   @IsOptional()

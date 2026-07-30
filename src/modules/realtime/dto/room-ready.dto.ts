@@ -1,8 +1,10 @@
-import { IsString, IsNotEmpty, IsBoolean } from 'class-validator';
+import { IsString, IsBoolean } from 'class-validator';
+import { IsRoomCode, NormalizeRoomCode } from '@/common/validators/is-room-code.decorator';
 
 export class RoomReadyDto {
+  @NormalizeRoomCode()
   @IsString()
-  @IsNotEmpty()
+  @IsRoomCode()
   roomCode!: string;
 
   @IsBoolean()

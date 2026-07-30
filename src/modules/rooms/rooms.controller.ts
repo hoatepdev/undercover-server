@@ -7,6 +7,7 @@ import { RoomsService } from './rooms.service';
 import { CreateRoomDto } from './dto/create-room.dto';
 import { JoinRoomDto } from './dto/join-room.dto';
 import { ReadyDto } from './dto/ready.dto';
+import { RoomCodeParamDto } from './dto/room-param.dto';
 import { UpdateRoomSettingsDto } from './dto/update-room-settings.dto';
 
 @ApiTags('rooms')
@@ -27,17 +28,17 @@ export class RoomsController {
   }
 
   @Get(':code')
-  get(@Param('code') code: string, @Session() session: CurrentSession) {
-    return this.roomsService.getRoomSnapshot(code, session.guestSessionId);
+  get(@Param() params: RoomCodeParamDto, @Session() session: CurrentSession) {
+    return this.roomsService.getRoomSnapshot(params.code, session.guestSessionId);
   }
 
   @Patch(':code/settings')
-  updateSettings(@Param('code') code: string, @Body() dto: UpdateRoomSettingsDto, @Session() session: CurrentSession) {
-    return this.roomsService.updateSettings(code, dto, session.guestSessionId);
+  updateSettings(@Param() params: RoomCodeParamDto, @Body() dto: UpdateRoomSettingsDto, @Session() session: CurrentSession) {
+    return this.roomsService.updateSettings(params.code, dto, session.guestSessionId);
   }
 
   @Post(':code/ready')
-  ready(@Param('code') code: string, @Body() dto: ReadyDto, @Session() session: CurrentSession) {
-    return this.roomsService.setReady(code, dto.ready, session.guestSessionId);
+  ready(@Param() params: RoomCodeParamDto, @Body() dto: ReadyDto, @Session() session: CurrentSession) {
+    return this.roomsService.setReady(params.code, dto.ready, session.guestSessionId);
   }
 }

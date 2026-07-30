@@ -1,10 +1,12 @@
 import { Type } from 'class-transformer';
-import { IsNotEmpty, IsString, ValidateNested } from 'class-validator';
+import { IsString, ValidateNested } from 'class-validator';
+import { IsRoomCode, NormalizeRoomCode } from '@/common/validators/is-room-code.decorator';
 import { UpdateRoomSettingsDto } from '@/modules/rooms/dto/update-room-settings.dto';
 
 export class RoomUpdateSettingsDto {
+  @NormalizeRoomCode()
   @IsString()
-  @IsNotEmpty()
+  @IsRoomCode()
   roomCode!: string;
 
   @ValidateNested()
