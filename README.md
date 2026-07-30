@@ -258,3 +258,8 @@ src/
 - Nếu Playwright hoặc Jest lỗi sau khi cài mới, chạy lại `npm install` và `npm run prisma:generate`.
 - Nếu lobby không cập nhật, kiểm tra access token trong Socket.IO auth và URL `CLIENT_URL`.
 - Không log token, secret word hoặc private role trong production.
+
+docker compose pull || true
+docker compose up -d --build postgres redis
+docker compose run --rm server npx prisma migrate deploy
+docker compose up -d --build server
